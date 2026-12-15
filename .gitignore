@@ -1,0 +1,6 @@
+bare
+*.o
+*.jsonl
+.env
+env
+config

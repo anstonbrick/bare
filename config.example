@@ -1,0 +1,9 @@
+# ~/.config/bare/config
+# Any OpenAI-compatible chat-completions server.
+BASE_URL=https://api.openai.com/v1
+MODEL=gpt-5
+
+# Optional
+# EFFORT=high        # sent as reasoning_effort
+# VERBOSE=1          # print each command to stderr
+# LOG=/tmp/bare.jsonl
