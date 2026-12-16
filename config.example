@@ -7,3 +7,7 @@ MODEL=gpt-5
 # EFFORT=high        # sent as reasoning_effort
 # VERBOSE=1          # print each command to stderr
 # LOG=/tmp/bare.jsonl
+# CMD_TIMEOUT=600    # seconds per command, 0 (default) = no limit
+# HTTP_TIMEOUT=1800  # seconds per model request, 0 (default) = no limit
+# MAX_STEPS=0        # model requests before giving up, 0 = no limit
+# PARALLEL=0         # run one turn's tool calls in order instead of at once

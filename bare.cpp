@@ -29,6 +29,7 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -287,7 +288,7 @@ static long long now_ms() {
 struct Job {
   pid_t pid = -1;
   int out = -1, pidfd = -1;
-  bool exited = false;
+  bool exited = false, timed_out = false;
   string head, tail;
   size_t total = 0;
   int code = 0;
@@ -318,7 +319,12 @@ static void start(Job& j, const string& cmd) {
   posix_spawn_file_actions_adddup2(&fa, p[1], 1);
   posix_spawn_file_actions_adddup2(&fa, p[1], 2);
   char* av[] = {const_cast<char*>("sh"), const_cast<char*>("-c"), const_cast<char*>(cmd.c_str()), nullptr};
-  int rc = posix_spawn(&j.pid, "/bin/sh", &fa, nullptr, av, environ);
+  posix_spawnattr_t at;  // SIG_IGN would survive exec: give commands the default SIGPIPE so `cmd | head` ends
+  sigset_t ss;
+  sigemptyset(&ss); sigaddset(&ss, SIGPIPE);
+  posix_spawnattr_init(&at); posix_spawnattr_setsigdefault(&at, &ss); posix_spawnattr_setflags(&at, POSIX_SPAWN_SETSIGDEF);
+  int rc = posix_spawn(&j.pid, "/bin/sh", &fa, &at, av, environ);
+  posix_spawnattr_destroy(&at);
   posix_spawn_file_actions_destroy(&fa);
   close(p[1]);
   if (rc) { close(p[0]); j.exited = true; j.code = 127; return; }
@@ -343,25 +349,34 @@ static void reap(Job& j) {
   j.code = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
   j.exited = true;
   drain(j);
-  if (j.out >= 0) { close(j.out); j.out = -1; }
+  if (j.out >= 0) {  // a background process still holds the pipe: keep it open and discard its output
+    fcntl(j.out, F_SETFL, 0);
+    std::thread([fd = j.out] { char b[65536]; while (read(fd, b, sizeof b) > 0); close(fd); }).detach();
+    j.out = -1;
+  }
   if (j.pidfd >= 0) { close(j.pidfd); j.pidfd = -1; }
 }
 
 // Runs every job to completion at once. A job is done when its shell exits, even if a background
-// process still holds the pipe open.
-static void run_all(std::vector<Job>& jobs) {
+// process still holds the pipe open. Jobs still running after limit_ms (0 = no limit) are killed.
+static void run_all(std::vector<Job>& jobs, long long limit_ms) {
+  long long deadline = now_ms() + limit_ms;
   for (;;) {
     std::vector<pollfd> fds;
     std::vector<std::pair<Job*, bool>> who;  // (job, is_pidfd)
     for (auto& j : jobs) {
-      if (j.exited) continue;
+      if (j.exited || j.pid < 0) continue;  // not started yet
       if (j.out >= 0) { fds.push_back({j.out, POLLIN, 0}); who.push_back({&j, false}); }
       if (j.pidfd >= 0) { fds.push_back({j.pidfd, POLLIN, 0}); who.push_back({&j, true}); }
       else if (j.out < 0) reap(j);  // no pidfd and the pipe closed: the shell is on its way out
     }
     if (fds.empty()) return;
-    int r = poll(fds.data(), fds.size(), -1);
+    int r = poll(fds.data(), fds.size(), limit_ms ? int(std::max(0LL, deadline - now_ms())) : -1);
     if (r < 0) { if (errno == EINTR) continue; return; }
+    if (r == 0) {  // deadline passed
+      for (auto& j : jobs) if (!j.exited && j.pid > 0) { kill(j.pid, SIGKILL); j.timed_out = true; reap(j); }
+      continue;
+    }
     for (size_t k = 0; k < fds.size(); k++) {
       if (!fds[k].revents) continue;
       Job& j = *who[k].first;
@@ -375,12 +390,13 @@ static void run_all(std::vector<Job>& jobs) {
   }
 }
 
-static string result(Job& j) {
+static string result(Job& j, long long timeout_s) {
   string out = j.head;
   if (j.tail.size() > KEEP) j.tail.erase(0, j.tail.size() - KEEP);
   size_t dropped = j.total - j.head.size() - j.tail.size();
   if (dropped) out += "\n[... " + std::to_string(dropped) + " bytes omitted ...]\n";
   out += j.tail;
+  if (j.timed_out) out += "\n[timed out after " + std::to_string(timeout_s) + "s]";
   out += "\n[exit " + std::to_string(j.code) + "]";
   return out;
 }
@@ -419,6 +435,10 @@ static const char* TOOLS =
 [[noreturn]] static void die(const string& m) { fprintf(stderr, "bare: %s\n", m.c_str()); exit(1); }
 
 int main(int argc, char** argv) {
+  if (argc == 2 && (!strcmp(argv[1], "-h") || !strcmp(argv[1], "--help"))) {
+    puts("usage: bare \"prompt\" (or pipe the prompt on stdin)\nconfig: ~/.config/bare/config and ~/.config/bare/env, keys BASE_URL MODEL EFFORT API_KEY LOG VERBOSE");
+    return 0;
+  }
   // prompt: the arguments, or stdin when there are none
   string prompt;
   for (int i = 1; i < argc; i++) { if (i > 1) prompt += ' '; prompt += argv[i]; }
@@ -438,6 +458,9 @@ int main(int argc, char** argv) {
 
   string base = cfg("BASE_URL"), model = cfg("MODEL"), effort = cfg("EFFORT"), key = cfg("API_KEY");
   string log_path = cfg("LOG"), verbose = cfg("VERBOSE");
+  auto num = [](const char* k, long d) { string s = cfg(k); return s.empty() ? d : atol(s.c_str()); };
+  long cmd_to = num("CMD_TIMEOUT", 0), http_to = num("HTTP_TIMEOUT", 0), max_steps = num("MAX_STEPS", 0);
+  bool seq = cfg("PARALLEL") == "0";
   // Keep the key (and the rest of bare's settings) out of the environment the model's commands inherit.
   std::vector<string> drop;
   for (char** e = environ; *e; e++) if (!strncmp(*e, "BARE_", 5)) drop.push_back(string(*e, strcspn(*e, "=")));
@@ -467,6 +490,8 @@ int main(int argc, char** argv) {
   curl_easy_setopt(h, CURLOPT_TCP_KEEPALIVE, 1L);
   curl_easy_setopt(h, CURLOPT_NOSIGNAL, 1L);
   curl_easy_setopt(h, CURLOPT_FOLLOWLOCATION, 1L);
+  curl_easy_setopt(h, CURLOPT_CONNECTTIMEOUT, 30L);
+  curl_easy_setopt(h, CURLOPT_TIMEOUT, http_to);
 
   long long t_start = now_ms();
   log_line(J::obj().set("type", J::str("header")).set("harness", J::str("bare")).set("version", J::num(2)).set("id", J::str(new_id()))
@@ -491,7 +516,9 @@ int main(int argc, char** argv) {
     exit(1);
   };
 
+  long steps = 0;
   for (;;) {
+    if (max_steps && ++steps > max_steps) fail("step cap reached");
     body.clear();
     body.reserve(pre.size() + msgs.size() + post.size());
     body += pre; body += msgs; body += post;
@@ -501,13 +528,14 @@ int main(int argc, char** argv) {
     long http = 0;
     string cerr;
     long long t0 = now_ms();
+    CURLcode rc_last = CURLE_OK;
     for (int attempt = 0; attempt < 4; attempt++) {
       resp.clear();
       http = 0;
-      CURLcode rc = curl_easy_perform(h);
+      CURLcode rc = rc_last = curl_easy_perform(h);
       if (rc == CURLE_OK) curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &http);
       else cerr = curl_easy_strerror(rc);
-      if (http == 200) break;
+      if (http == 200 || rc_last == CURLE_OPERATION_TIMEDOUT) break;
       if (http != 0 && http != 429 && http < 500) break;  // client error: retrying will not help
       if (attempt < 3) sleep(1 << attempt);
     }
@@ -520,14 +548,14 @@ int main(int argc, char** argv) {
     const J* msg = choices && choices->t == J::Arr && !choices->a.empty() ? choices->a[0].get("message") : nullptr;
     if (!msg) fail("no message in response: " + resp.substr(0, 500));
 
-    // Send the assistant message back as returned (content, reasoning_content, tool_calls).
+    // Send the whole assistant message back: every non-null field, role first, content always a string.
     J am = J::obj().set("role", J::str("assistant"));
     const J* content = msg->get("content");
     am.set("content", content && content->t == J::Str ? *content : J::str(""));
-    if (const J* rc = msg->get("reasoning_content")) if (rc->t == J::Str && !rc->s.empty()) am.set("reasoning_content", *rc);
+    for (auto& [k, v] : msg->o)
+      if (k != "role" && k != "content" && v.t != J::Null && !(k == "tool_calls" && v.a.empty())) am.set(k, v);
     const J* calls = msg->get("tool_calls");
     bool has_calls = calls && calls->t == J::Arr && !calls->a.empty();
-    if (has_calls) am.set("tool_calls", *calls);
     msgs += ','; dump(am, msgs);
 
     J lg = J::obj().set("type", J::str("assistant")).set("atMs", J::num(now_ms())).set("latencyMs", J::num(latency))
@@ -536,6 +564,7 @@ int main(int argc, char** argv) {
     log_line(lg);
 
     if (!has_calls) {
+      if (choices->a[0].text("finish_reason") == "length") fail("reply cut off (finish_reason=length)");
       string answer = content && content->t == J::Str ? content->s : "";
       log_line(J::obj().set("type", J::str("final")).set("atMs", J::num(now_ms())).set("text", J::str(answer)));
       fwrite(answer.data(), 1, answer.size(), stdout);
@@ -569,13 +598,14 @@ int main(int argc, char** argv) {
       else if (ok) {
         if (!verbose.empty() && verbose != "0") fprintf(stderr, "$ %s\n", command.c_str());
         start(jobs[k], command);
+        if (seq) run_all(jobs, cmd_to * 1000);  // sequential: finish this call before the next
       } else jobs[k].exited = true;
       if (!outs[k].empty()) jobs[k].exited = true;
     }
-    run_all(jobs);
+    run_all(jobs, cmd_to * 1000);
     long long dur = now_ms() - t_run;
     for (size_t k = 0; k < n; k++) {
-      if (outs[k].empty()) outs[k] = result(jobs[k]);
+      if (outs[k].empty()) outs[k] = result(jobs[k], cmd_to);
       msgs += ",{\"role\":\"tool\",\"tool_call_id\":" + quote(ids[k]) + ",\"content\":" + quote(outs[k]) + "}";
       log_line(J::obj().set("type", J::str("tool")).set("atMs", J::num(now_ms())).set("toolCallId", J::str(ids[k]))
                    .set("name", J::str(names[k])).set("input", inputs[k]).set("output", J::str(outs[k])).set("durationMs", J::num(dur)));
